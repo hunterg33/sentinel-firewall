@@ -285,7 +285,8 @@ class SentinelFirewall:
             self.dashboard._auth_username = auth_cfg.get('username', 'admin')
             self.dashboard._auth_password = auth_cfg.get('password', '')
             if self.dashboard._auth_enabled and not self.dashboard._auth_password:
-                self.logger.warning('Dashboard auth enabled but no password set in config!')
+                self.logger.warning('Dashboard auth enabled but no password set in config — '
+                                    'all dashboard requests will be rejected until one is set.')
 
             # Wire up all module references
             self.dashboard.dns_proxy = self.dns_proxy

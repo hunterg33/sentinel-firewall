@@ -12,7 +12,7 @@ import secrets
 import threading
 import functools
 from flask import Flask, render_template, jsonify, request, g
-from flask_socketio import SocketIO
+from flask_socketio import SocketIO, ConnectionRefusedError
 
 from src.event_bus import event_bus, Event, EventType, Severity
 from src.validators import (
@@ -51,8 +51,9 @@ class Dashboard:
             )
         self.app.config["SECRET_KEY"] = secret
         self._csrf_token = secrets.token_hex(32)  # per-process CSRF token
-        self.socketio = SocketIO(self.app, async_mode="threading",
-                                 cors_allowed_origins="*")
+        # cors_allowed_origins left at its default (same-origin only). "*" let
+        # any website open a Socket.IO connection to the dashboard.
+        self.socketio = SocketIO(self.app, async_mode="threading")
 
         # State
         self._recent_alerts: list = []
@@ -80,17 +81,31 @@ class Dashboard:
         self._setup_socketio()
         self._subscribe_events()
 
+    def _check_auth(self) -> bool:
+        """Return True if the current request carries valid Basic Auth
+        credentials (or auth is disabled). Works for both HTTP routes and the
+        Socket.IO connect handler, which runs inside the handshake request's
+        context."""
+        if not self._auth_enabled:
+            return True
+        # Fail closed: auth enabled with no password configured must not
+        # accept an empty password.
+        if not self._auth_password:
+            return False
+        auth = request.authorization
+        if not auth or auth.type != "basic" or auth.password is None:
+            return False
+        user_ok = secrets.compare_digest(
+            (auth.username or "").encode(), self._auth_username.encode())
+        pass_ok = secrets.compare_digest(
+            auth.password.encode(), self._auth_password.encode())
+        return user_ok and pass_ok
+
     def _require_auth(self, f):
         """Decorator: enforce HTTP Basic Auth if auth is enabled."""
         @functools.wraps(f)
         def decorated(*args, **kwargs):
-            if not self._auth_enabled:
-                return f(*args, **kwargs)
-            auth = request.authorization
-            if (not auth
-                    or auth.username != self._auth_username
-                    or not secrets.compare_digest(
-                        auth.password.encode(), self._auth_password.encode())):
+            if not self._check_auth():
                 return (
                     jsonify({"error": "Authentication required"}),
                     401,
@@ -111,24 +126,29 @@ class Dashboard:
 
     def _setup_routes(self):
         @self.app.route("/")
+        @self._require_auth
         def index():
             # Expose CSRF token to the frontend via template
             return render_template("index.html", csrf_token=self._csrf_token)
 
         @self.app.route("/api/csrf-token")
+        @self._require_auth
         def csrf_token_endpoint():
             """Allows JS to fetch the CSRF token on load."""
             return jsonify({"csrf_token": self._csrf_token})
 
         @self.app.route("/api/stats")
+        @self._require_auth
         def api_stats():
             return jsonify(self._build_full_stats())
 
         @self.app.route("/api/alerts")
+        @self._require_auth
         def api_alerts():
             return jsonify(self._recent_alerts[-200:])
 
         @self.app.route("/api/dns")
+        @self._require_auth
         def api_dns():
             dns_stats = self.dns_proxy.get_stats() if self.dns_proxy else {}
             bl_stats = self.blocklist_manager.get_stats() if self.blocklist_manager else {}
@@ -139,6 +159,7 @@ class Dashboard:
             })
 
         @self.app.route("/api/traffic")
+        @self._require_auth
         def api_traffic():
             traffic = self.packet_engine.get_stats() if self.packet_engine else {}
             return jsonify({
@@ -179,6 +200,7 @@ class Dashboard:
 
         # ── Threat Intel API ──
         @self.app.route("/api/threat_intel")
+        @self._require_auth
         def api_threat_intel():
             if not self.threat_intel:
                 return jsonify({"enabled": False})
@@ -224,6 +246,7 @@ class Dashboard:
 
         # ── Suricata API ──
         @self.app.route("/api/suricata")
+        @self._require_auth
         def api_suricata():
             if not self.suricata_engine:
                 return jsonify({"enabled": False})
@@ -234,6 +257,7 @@ class Dashboard:
 
         # ── WFP / App Control API ──
         @self.app.route("/api/apps")
+        @self._require_auth
         def api_apps():
             if not self.wfp_controller:
                 return jsonify({"enabled": False})
@@ -318,6 +342,7 @@ class Dashboard:
             return jsonify({"status": "ok", "flushed": path or "all"})
 
         @self.app.route("/api/apps/cache/stats")
+        @self._require_auth
         def cache_stats():
             return jsonify(path_cache_stats())
 
@@ -332,7 +357,13 @@ class Dashboard:
 
     def _setup_socketio(self):
         @self.socketio.on("connect")
-        def on_connect():
+        def on_connect(auth=None):
+            # Runs inside the Engine.IO handshake request, so the browser's
+            # cached Basic Auth header is available via flask.request.
+            if not self._check_auth():
+                logger.warning("Rejected unauthenticated Socket.IO connection "
+                               "from %s", request.remote_addr)
+                raise ConnectionRefusedError("Authentication required")
             logger.debug("Dashboard client connected")
             self.socketio.emit("full_state", self._build_full_stats())
 
