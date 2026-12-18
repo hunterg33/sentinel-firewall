@@ -13,3 +13,10 @@ build/
 config/default_config.yaml
 data/
 logs/
+# TLS key material for the dashboard (never commit)
+certs/
+*.pem
+*.key
+
+# Local virtualenv
+.venv/

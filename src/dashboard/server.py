@@ -5,8 +5,10 @@ DNS filtering stats, threat intel, Suricata rules, and app control.
 """
 
 import os
+import ssl
 import math
 import time
+import ipaddress
 import json
 import logging
 import secrets
@@ -28,14 +30,43 @@ from src.validators import (
 logger = logging.getLogger("sentinel.dashboard")
 
 
+class DashboardTLSError(RuntimeError):
+    """TLS is enabled but the certificate/key cannot be used."""
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class Dashboard:
     """Real-time web dashboard for Sentinel Firewall."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8080,
-                 update_interval: float = 1.0):
+                 update_interval: float = 1.0,
+                 tls_enabled: bool = False,
+                 tls_cert_file: str | None = None,
+                 tls_key_file: str | None = None):
         self.host = host
         self.port = port
         self.update_interval = update_interval
+        self._tls_enabled = bool(tls_enabled)
+        self._tls_cert_file = tls_cert_file
+        self._tls_key_file = tls_key_file
+
+        if not _is_loopback(host):
+            logger.warning(
+                "Dashboard host is %s, not loopback: the dashboard (including "
+                "/api/apps/panic) will be reachable from other machines. "
+                "Use 127.0.0.1 unless you really need remote access.", host)
+            if not self._tls_enabled:
+                logger.warning(
+                    "Dashboard is exposed beyond loopback WITHOUT TLS: "
+                    "credentials and CSRF tokens travel in cleartext.")
 
         self.app = Flask(
             __name__,
@@ -486,7 +517,66 @@ class Dashboard:
             },
         }
 
+    @property
+    def tls_enabled(self) -> bool:
+        return self._tls_enabled
+
+    @property
+    def scheme(self) -> str:
+        return "https" if self._tls_enabled else "http"
+
+    @property
+    def url(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{self.scheme}://{host}:{self.port}"
+
+    def _build_ssl_context(self) -> ssl.SSLContext | None:
+        """Return an SSLContext when TLS is enabled, else None.
+
+        Fails closed: any problem with the cert or key raises
+        DashboardTLSError. It never falls back to plain HTTP.
+        """
+        if not self._tls_enabled:
+            return None
+
+        for label, path in (("cert_file", self._tls_cert_file),
+                            ("key_file", self._tls_key_file)):
+            if not path:
+                raise DashboardTLSError(f"dashboard.tls.{label} is not set")
+            if not os.path.isfile(path):
+                raise DashboardTLSError(
+                    f"dashboard.tls.{label} not found: {path}")
+            try:
+                with open(path, "rb"):
+                    pass
+            except OSError as e:
+                raise DashboardTLSError(
+                    f"dashboard.tls.{label} is not readable: {path} ({e})") from e
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ctx.load_cert_chain(self._tls_cert_file, self._tls_key_file)
+        except (ssl.SSLError, OSError) as e:
+            raise DashboardTLSError(
+                f"could not load TLS certificate/key "
+                f"({self._tls_cert_file}, {self._tls_key_file}): {e}") from e
+        return ctx
+
     def start(self):
+        """Start the dashboard server thread.
+
+        Raises DashboardTLSError (after logging it) when TLS is enabled but
+        unusable; the server is not started in that case.
+        """
+        try:
+            ssl_context = self._build_ssl_context()
+        except DashboardTLSError as e:
+            logger.error("Refusing to start dashboard: TLS is enabled but %s. "
+                         "Fix the cert/key paths or set dashboard.tls.enabled "
+                         "to false.", e)
+            raise
+
         def run():
             self.socketio.run(
                 self.app,
@@ -495,6 +585,12 @@ class Dashboard:
                 debug=False,
                 use_reloader=False,
                 log_output=False,
+                ssl_context=ssl_context,
+                # Flask-SocketIO >= 5.3 refuses to start the Werkzeug server
+                # when stdin is not a TTY (service, pythonw, scheduled task)
+                # unless this is set. The dashboard is a single-user,
+                # loopback-bound admin UI, so Werkzeug is acceptable here.
+                allow_unsafe_werkzeug=True,
             )
 
         thread = threading.Thread(target=run, daemon=True, name="dashboard")
@@ -504,9 +600,9 @@ class Dashboard:
             event_type=EventType.SYSTEM_START,
             severity=Severity.INFO,
             source="dashboard",
-            message=f"Dashboard running at http://{self.host}:{self.port}",
+            message=f"Dashboard running at {self.url}",
         ))
-        logger.info(f"Dashboard started at http://{self.host}:{self.port}")
+        logger.info(f"Dashboard started at {self.url}")
 
     def stop(self):
         logger.info("Dashboard stopped")
