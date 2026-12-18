@@ -386,16 +386,24 @@ function updateTopTalkers(talkers) {
     const entries = Object.entries(talkers).sort((a, b) => b[1] - a[1]).slice(0, 10);
     const maxVal = entries.length > 0 ? entries[0][1] : 1;
 
-    tbody.innerHTML = entries.map(([ip, count]) => {
+    // Built with DOM APIs, not innerHTML: an inline style="" attribute would
+    // be blocked by the Content-Security-Policy, while element.style is allowed.
+    tbody.replaceChildren(...entries.map(([ip, count]) => {
         const pct = Math.round((count / maxVal) * 100);
-        return `
-            <tr>
-                <td>${ip}</td>
-                <td>${formatNumber(count)}</td>
-                <td class="bar-cell"><div class="bar-fill" style="width:${pct}%"></div></td>
-            </tr>
-        `;
-    }).join('');
+        const tr = document.createElement('tr');
+        const tdIp = document.createElement('td');
+        tdIp.textContent = ip;
+        const tdCount = document.createElement('td');
+        tdCount.textContent = formatNumber(count);
+        const tdBar = document.createElement('td');
+        tdBar.className = 'bar-cell';
+        const bar = document.createElement('div');
+        bar.className = 'bar-fill';
+        bar.style.width = pct + '%';
+        tdBar.appendChild(bar);
+        tr.append(tdIp, tdCount, tdBar);
+        return tr;
+    }));
 }
 
 function rebuildBandwidthChart() {
@@ -447,6 +455,11 @@ function unblockDomain() {
         })
         .catch(handleFetchError);
 }
+
+
+// Wired here instead of inline onclick= attributes (blocked by the CSP).
+document.getElementById('btn-block-domain').addEventListener('click', blockDomain);
+document.getElementById('btn-unblock-domain').addEventListener('click', unblockDomain);
 
 
 // --- Uptime ticker ---

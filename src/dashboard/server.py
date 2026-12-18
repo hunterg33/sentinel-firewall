@@ -30,6 +30,26 @@ from src.validators import (
 logger = logging.getLogger("sentinel.dashboard")
 
 
+# Only the third-party origins index.html actually loads from:
+#   scripts: cdn.socket.io (Socket.IO client), cdn.jsdelivr.net (Chart.js)
+#   styles:  fonts.googleapis.com (font CSS); fonts: fonts.gstatic.com
+# connect-src 'self' covers same-origin fetch() and the ws:/wss: Socket.IO
+# upgrade (CSP Level 3 'self' matching). No 'unsafe-inline' anywhere: the
+# page has no inline scripts, event-handler attributes or style attributes.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' https://cdn.socket.io https://cdn.jsdelivr.net",
+    "style-src 'self' https://fonts.googleapis.com",
+    "font-src https://fonts.gstatic.com",
+    "img-src 'self'",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+
+
 class DashboardTLSError(RuntimeError):
     """TLS is enabled but the certificate/key cannot be used."""
 
@@ -188,6 +208,18 @@ class Dashboard:
         return 60
 
     def _setup_routes(self):
+        @self.app.after_request
+        def security_headers(response):
+            h = response.headers
+            h["X-Content-Type-Options"] = "nosniff"
+            h["X-Frame-Options"] = "DENY"
+            h["Referrer-Policy"] = "no-referrer"
+            h["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+            if self._tls_enabled:
+                # No includeSubDomains/preload: this is a local admin UI.
+                h["Strict-Transport-Security"] = "max-age=31536000"
+            return response
+
         @self.app.errorhandler(429)
         def rate_limited(e):
             retry_after = self._retry_after_seconds()
