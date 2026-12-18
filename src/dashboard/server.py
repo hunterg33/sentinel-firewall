@@ -5,6 +5,7 @@ DNS filtering stats, threat intel, Suricata rules, and app control.
 """
 
 import os
+import math
 import time
 import json
 import logging
@@ -13,6 +14,8 @@ import threading
 import functools
 from flask import Flask, render_template, jsonify, request, g
 from flask_socketio import SocketIO, ConnectionRefusedError
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 
 from src.event_bus import event_bus, Event, EventType, Severity
 from src.validators import (
@@ -54,6 +57,28 @@ class Dashboard:
         # cors_allowed_origins left at its default (same-origin only). "*" let
         # any website open a Socket.IO connection to the dashboard.
         self.socketio = SocketIO(self.app, async_mode="threading")
+
+        # Rate limiting. Keyed by client IP; since the dashboard binds to
+        # loopback, in practice every limit is shared by all local clients.
+        #
+        # - default_limits: 200/min on every Flask route without its own limit.
+        # - application_limits + deduct_when: a separate 10/min budget that
+        #   only failed-auth (401) responses draw from. Once exhausted, every
+        #   route returns 429 for the rest of the window, which stops
+        #   password guessing.
+        #
+        # Socket.IO traffic (/socket.io/...) is handled by Flask-SocketIO's
+        # WSGI middleware before Flask sees it, so it never reaches the
+        # limiter and the dashboard's polling transport cannot throttle itself.
+        self.limiter = Limiter(
+            get_remote_address,
+            app=self.app,
+            default_limits=["200 per minute"],
+            application_limits=["10 per minute"],
+            application_limits_deduct_when=lambda response: response.status_code == 401,
+            storage_uri="memory://",
+            strategy="fixed-window",
+        )
 
         # State
         self._recent_alerts: list = []
@@ -124,7 +149,32 @@ class Dashboard:
             return f(*args, **kwargs)
         return decorated
 
+    def _retry_after_seconds(self) -> int:
+        """Seconds until the breached limit's window resets (min 1)."""
+        current = self.limiter.current_limit
+        if current is not None:
+            return max(1, math.ceil(current.reset_at - time.time()))
+        return 60
+
     def _setup_routes(self):
+        @self.app.errorhandler(429)
+        def rate_limited(e):
+            retry_after = self._retry_after_seconds()
+            logger.warning(
+                "Rate limit exceeded: %s %s from %s (limit %s, retry in %ss)",
+                request.method, request.path, request.remote_addr,
+                e.description, retry_after,
+            )
+            resp = jsonify({
+                "error": "rate_limited",
+                "message": (f"Too many requests ({e.description}). "
+                            f"Try again in {retry_after}s."),
+                "retry_after": retry_after,
+            })
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
+
         @self.app.route("/")
         @self._require_auth
         def index():
@@ -169,6 +219,7 @@ class Dashboard:
             })
 
         @self.app.route("/api/dns/block", methods=["POST"])
+        @self.limiter.limit("30 per minute")
         @self._require_auth
         @self._require_csrf
         def block_domain():
@@ -184,6 +235,7 @@ class Dashboard:
             return jsonify({"status": "error", "message": "Blocklist manager not available"}), 503
 
         @self.app.route("/api/dns/unblock", methods=["POST"])
+        @self.limiter.limit("30 per minute")
         @self._require_auth
         @self._require_csrf
         def unblock_domain():
@@ -211,6 +263,7 @@ class Dashboard:
             })
 
         @self.app.route("/api/threat_intel/check_ip", methods=["POST"])
+        @self.limiter.limit("60 per minute")
         @self._require_auth
         @self._require_csrf
         def check_ip():
@@ -228,6 +281,7 @@ class Dashboard:
             return jsonify({"error": "Threat intel not available"}), 503
 
         @self.app.route("/api/threat_intel/check_domain", methods=["POST"])
+        @self.limiter.limit("60 per minute")
         @self._require_auth
         @self._require_csrf
         def check_domain():
@@ -269,6 +323,7 @@ class Dashboard:
             })
 
         @self.app.route("/api/apps/block", methods=["POST"])
+        @self.limiter.limit("30 per minute")
         @self._require_auth
         @self._require_csrf
         def block_app():
@@ -316,6 +371,7 @@ class Dashboard:
             return jsonify({"error": "Failed to block (may be a protected process)"}), 400
 
         @self.app.route("/api/apps/unblock", methods=["POST"])
+        @self.limiter.limit("30 per minute")
         @self._require_auth
         @self._require_csrf
         def unblock_app():
@@ -347,6 +403,7 @@ class Dashboard:
             return jsonify(path_cache_stats())
 
         @self.app.route("/api/apps/panic", methods=["POST"])
+        @self.limiter.limit("3 per minute")
         @self._require_auth
         @self._require_csrf
         def panic():

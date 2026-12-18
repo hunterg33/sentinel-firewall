@@ -3,14 +3,58 @@
    Real-time WebSocket communication + Chart.js visualizations
    ============================================================ */
 
+// --- Notices (non-blocking status messages) ---
+let noticeTimer = null;
+function showNotice(message, kind = 'warning') {
+    let el = document.getElementById('notice');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'notice';
+        el.setAttribute('role', 'status');
+        document.body.appendChild(el);
+    }
+    el.textContent = message;
+    el.className = 'notice notice-' + kind + ' notice-visible';
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => el.classList.remove('notice-visible'), 6000);
+}
+
+// --- Fetch wrapper: surfaces rate limiting (HTTP 429) to the user ---
+class RateLimitError extends Error {}
+
+async function apiFetch(url, options = {}) {
+    const r = await fetch(url, options);
+    if (r.status === 429) {
+        const retryAfter = r.headers.get('Retry-After');
+        let message = 'Too many requests — the dashboard is rate limiting this action.';
+        try {
+            const d = await r.json();
+            if (d && d.message) message = d.message;
+        } catch (_) { /* non-JSON body */ }
+        if (retryAfter && !/try again/i.test(message)) {
+            message += ` Try again in ${retryAfter}s.`;
+        }
+        showNotice(message, 'warning');
+        throw new RateLimitError(message);
+    }
+    return r;
+}
+
+// Rate-limit errors were already shown by apiFetch; report anything else.
+function handleFetchError(err) {
+    if (err instanceof RateLimitError) return;
+    showNotice('Request failed: ' + (err && err.message ? err.message : err), 'error');
+}
+
 // --- CSRF Token ---
 let CSRF_TOKEN = "";
-fetch("/api/csrf-token")
+apiFetch("/api/csrf-token")
     .then(r => r.json())
-    .then(d => { CSRF_TOKEN = d.csrf_token; });
+    .then(d => { CSRF_TOKEN = d.csrf_token; })
+    .catch(handleFetchError);
 
 function postJSON(url, body) {
-    return fetch(url, {
+    return apiFetch(url, {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
@@ -378,11 +422,12 @@ function blockDomain() {
         .then(d => {
             if (d.status === 'ok') {
                 input.value = '';
-                fetch('/api/stats').then(r => r.json()).then(d => updateBlocklistStats(d.blocklist));
+                apiFetch('/api/stats').then(r => r.json()).then(d => updateBlocklistStats(d.blocklist)).catch(handleFetchError);
             } else {
                 alert('Error: ' + (d.message || d.error));
             }
-        });
+        })
+        .catch(handleFetchError);
 }
 
 function unblockDomain() {
@@ -395,22 +440,26 @@ function unblockDomain() {
         .then(d => {
             if (d.status === 'ok') {
                 input.value = '';
-                fetch('/api/stats').then(r => r.json()).then(d => updateBlocklistStats(d.blocklist));
+                apiFetch('/api/stats').then(r => r.json()).then(d => updateBlocklistStats(d.blocklist)).catch(handleFetchError);
             } else {
                 alert('Error: ' + (d.message || d.error));
             }
-        });
+        })
+        .catch(handleFetchError);
 }
 
 
 // --- Uptime ticker ---
 let startTime = Date.now();
 setInterval(() => {
-    fetch('/api/stats').then(r => r.json()).then(data => {
+    apiFetch('/api/stats').then(r => r.json()).then(data => {
         if (data.uptime) {
             document.getElementById('uptime').textContent = 'Uptime: ' + formatUptime(data.uptime);
         }
-    }).catch(() => {});
+    }).catch(err => {
+        // 429 is surfaced by apiFetch; other transient poll errors stay quiet.
+        if (!(err instanceof RateLimitError)) console.debug('stats poll failed', err);
+    });
 }, 10000);
 
 
