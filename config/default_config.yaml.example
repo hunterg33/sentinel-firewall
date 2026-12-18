@@ -130,10 +130,16 @@ app_control:
 
 dashboard:
   enabled: true
-  host: 127.0.0.1
+  host: 127.0.0.1              # Keep on loopback. Any other address logs a warning.
   port: 8080
   update_interval: 1           # seconds between WebSocket pushes
   max_events: 10000            # max events to keep in memory
+  tls:
+    enabled: false             # true = serve the dashboard over HTTPS only (see README).
+                               # If true and the cert/key is missing or unreadable, the
+                               # dashboard refuses to start. It never falls back to HTTP.
+    cert_file: certs/dashboard.pem        # Relative paths resolve from the project root
+    key_file: certs/dashboard-key.pem     # Private key: certs/ is gitignored, never commit it
   auth:
     enabled: true              # KEEP THIS ENABLED — disabling exposes /api/apps/panic
     username: admin

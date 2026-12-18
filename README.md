@@ -124,6 +124,7 @@ python setup.py
 python -m src.main
 
 # Dashboard at http://127.0.0.1:8080
+# (https://127.0.0.1:8080 when dashboard.tls.enabled is true; see Dashboard Security)
 ```
 
 ### Selective Modules
@@ -169,6 +170,54 @@ suricata:
       url: https://rules.emergingthreats.net/open/suricata-7.0/rules/emerging-malware.rules
       enabled: true
 ```
+
+### Dashboard Security
+
+```yaml
+dashboard:
+  host: 127.0.0.1              # Keep on loopback; any other address logs a warning
+  port: 8080
+  tls:
+    enabled: false             # true = HTTPS only; refuses to start if cert/key is unusable
+    cert_file: certs/dashboard.pem
+    key_file: certs/dashboard-key.pem
+  auth:
+    enabled: true
+    username: admin
+    password: ""               # Set a strong password; empty = every request is rejected
+```
+
+- **Authentication:** every page, API route and the Socket.IO connection need HTTP Basic Auth.
+  If auth is enabled with an empty password, all requests are rejected.
+- **Rate limiting:** 200 requests/min per client by default. Stricter limits apply to
+  `/api/apps/panic` (3/min), app and DNS block/unblock (30/min) and threat-intel lookups
+  (60/min). After 10 failed logins in a minute, every route returns `429` until the
+  window resets. Throttled requests get a JSON body and a `Retry-After` header.
+- **Security headers:** a strict Content-Security-Policy, `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and HSTS when TLS is on.
+
+#### HTTPS with a locally trusted certificate (mkcert)
+
+[mkcert](https://github.com/FiloSottile/mkcert) creates a local CA that your browser
+trusts, so you get HTTPS with no certificate warnings. On Windows install it with
+`winget install FiloSottile.mkcert` (or `choco install mkcert`), then run from the project root:
+
+```bash
+mkcert -install    # one-time: adds the local CA to your trust store
+mkdir certs
+mkcert -cert-file certs/dashboard.pem -key-file certs/dashboard-key.pem localhost 127.0.0.1
+```
+
+Then set `dashboard.tls.enabled: true` and open `https://127.0.0.1:8080`.
+
+- `certs/` and `*.pem` are gitignored. **Never commit `dashboard-key.pem`**, and never share
+  the mkcert root CA key (`mkcert -CAROOT` shows where it lives).
+- With TLS enabled the dashboard sends `Strict-Transport-Security`. Browsers then remember to
+  use HTTPS for that host. Browsers ignore HSTS for IP addresses, so with `127.0.0.1` it has
+  no effect, but if you browse to `https://localhost:8080` some browsers will also force
+  HTTPS for other local dev servers on `localhost`.
+- If TLS is enabled and the cert or key is missing, unreadable or mismatched, Sentinel logs
+  an error and does **not** start the dashboard. It never falls back to plain HTTP.
 
 ### Application Control
 

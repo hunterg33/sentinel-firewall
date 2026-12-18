@@ -32,7 +32,15 @@ from src.threat_intel.ids_integration import ThreatIntelDetector
 from src.suricata.rule_parser import load_rules_file, load_rules_from_url
 from src.suricata.rule_engine import SuricataRuleEngine
 from src.wfp.wfp_controller import WFPController
-from src.dashboard.server import Dashboard
+from src.dashboard.server import Dashboard, DashboardTLSError
+
+
+def _resolve_path(path):
+    """Resolve a config path relative to the project root (not the CWD)."""
+    if not path:
+        return path
+    p = Path(path)
+    return str(p if p.is_absolute() else PROJECT_ROOT / p)
 
 
 def setup_logging(config: Config):
@@ -274,10 +282,14 @@ class SentinelFirewall:
         if self.config.get("dashboard", "enabled", default=True):
             self.logger.info(f"[{step}/{total_steps}] Initializing dashboard...")
 
+            tls_cfg = self.config.get("dashboard", "tls", default={}) or {}
             self.dashboard = Dashboard(
                 host=self.config.get("dashboard", "host", default="127.0.0.1"),
                 port=self.config.get("dashboard", "port", default=8080),
                 update_interval=self.config.get("dashboard", "update_interval", default=1),
+                tls_enabled=bool(tls_cfg.get("enabled", False)),
+                tls_cert_file=_resolve_path(tls_cfg.get("cert_file", "certs/dashboard.pem")),
+                tls_key_file=_resolve_path(tls_cfg.get("key_file", "certs/dashboard-key.pem")),
             )
             # Wire auth config
             auth_cfg = self.config.get('dashboard', 'auth', default={})
@@ -285,7 +297,8 @@ class SentinelFirewall:
             self.dashboard._auth_username = auth_cfg.get('username', 'admin')
             self.dashboard._auth_password = auth_cfg.get('password', '')
             if self.dashboard._auth_enabled and not self.dashboard._auth_password:
-                self.logger.warning('Dashboard auth enabled but no password set in config!')
+                self.logger.warning('Dashboard auth enabled but no password set in config — '
+                                    'all dashboard requests will be rejected until one is set.')
 
             # Wire up all module references
             self.dashboard.dns_proxy = self.dns_proxy
@@ -295,11 +308,16 @@ class SentinelFirewall:
             self.dashboard.threat_intel = self.threat_intel
             self.dashboard.suricata_engine = self.suricata_engine
             self.dashboard.wfp_controller = self.wfp_controller
-            self.dashboard.start()
-
-            dash_host = self.config.get("dashboard", "host", default="127.0.0.1")
-            dash_port = self.config.get("dashboard", "port", default=8080)
-            self.logger.info(f"   Dashboard: http://{dash_host}:{dash_port}")
+            try:
+                self.dashboard.start()
+            except DashboardTLSError:
+                # Already logged by Dashboard.start(). Fail closed: no
+                # dashboard at all rather than an HTTP fallback. Other
+                # modules (DNS, IDS, WFP) keep running.
+                self.logger.error("   Dashboard NOT started (TLS misconfigured).")
+                self.dashboard = None
+            else:
+                self.logger.info(f"   Dashboard: {self.dashboard.url}")
         else:
             self.logger.info(f"[{step}/{total_steps}] Dashboard — DISABLED")
 
@@ -314,7 +332,7 @@ class SentinelFirewall:
             dns_port = self.config.get("dns_filter", "listen_port", default=5353)
             print(f"\n  DNS filtering: nslookup example.com 127.0.0.1 -port={dns_port}")
         if self.dashboard:
-            print(f"  Dashboard:     http://127.0.0.1:{self.config.get('dashboard', 'port', default=8080)}")
+            print(f"  Dashboard:     {self.dashboard.url}")
         print()
 
     def _print_summary(self):
@@ -333,7 +351,7 @@ class SentinelFirewall:
         if self.wfp_controller:
             modules.append("WFP App Control")
         if self.dashboard:
-            modules.append("Dashboard")
+            modules.append(f"Dashboard ({self.dashboard.url})")
 
         for m in modules:
             self.logger.info(f"   ✓ {m}")
